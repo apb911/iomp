@@ -1,0 +1,929 @@
+---
+title: "HW 4"
+format: pdf
+editor: visual
+---
+
+#Initial Configuration
+```{r}
+#| label: clear-workspace
+#| include: false
+############################################################################################
+############################################################################################
+# Clear workspace 
+rm(list = ls())
+############################################################################################
+```
+
+```{r}
+#| label: install-packages
+#| include: false
+#| eval: true
+
+install_load_packages <- function(packages) {
+  installed <- rownames(installed.packages())
+  missing   <- setdiff(packages, installed)
+  if (length(missing) > 0) install.packages(missing, dependencies = TRUE)
+  suppressPackageStartupMessages(
+    invisible(lapply(packages, require, character.only = TRUE))
+  )
+}
+
+install_load_packages(c(
+  "tidyverse",   # core meta-package: ggplot2, dplyr, tidyr, readr, purrr, tibble, stringr, forcats
+  "janitor",     # data cleaning helpers (clean_names, tabyl, remove_empty, etc.)
+  "lubridate",   # date/time parsing and arithmetic
+  "openxlsx",    # read, write, and style Excel workbooks (.xlsx)
+  "conflicted",  # explicit resolution of function-name conflicts across packages
+  "devtools",    # package development tools
+  "sentimentr",  # sentiment scoring for text/comments
+  "tidylog"      # adds informative console logging to dplyr/tidyr verbs; load LAST
+  
+))
+
+for (f in getNamespaceExports("tidylog")) {
+  conflicted::conflict_prefer(f, "tidylog", quiet = TRUE)
+}
+```
+
+```{r}
+#| label: load-libraries
+#| include: false
+
+suppressPackageStartupMessages({
+    library(tidyverse)                       # Core meta-package: ggplot2, dplyr, tidyr, readr, purrr, tibble, stringr, forcats
+    library(janitor)                         # Data cleaning helpers (clean_names, tabyl, remove_empty, etc.)
+    library(lubridate)                       # Date/time parsing and arithmetic
+    library(readxl)                          # Read Excel (.xls/.xlsx) files without external dependencies
+    library(conflicted)                      # Explicit resolution of function name conflicts across packages
+    library(sessioninfo)                     # Detailed R session/environment reporting for reproducibility
+    library(devtools)                        # Package development tools
+    library(sentimentr)                      # Sentiment scoring for text/comments
+    library(tidylog, warn.conflicts = FALSE) # Adds informative console logging to dplyr/tidyr verbs NOTE: MAKE SURE TO ALWAYS LOAD LAST!!!
+})
+
+for (f in getNamespaceExports("tidylog")) {
+  conflicted::conflict_prefer(f, "tidylog", quiet = TRUE)
+}
+```
+
+```{r}
+#| label: prefer-dplyr-filter
+#| include: false
+conflict_prefer("filter", "dplyr")
+```
+
+```{r}
+#| label: clean-up-margins
+#| include: false
+knitr::opts_chunk$set(
+  tidy.opts = list(width.cutoff = 80),
+  tidy = TRUE
+)
+```
+
+# Webscraping
+```{r}
+#| label: load-data-manually
+library(readr)
+dfhw <- read.csv("https://github.com/RobStilson/Employee-Datasets/raw/refs/heads/main/Honeywell%20Glassdoor%20Dataset/glassdoortest1.csv")
+
+```
+
+## Column Names
+```{r}
+#| label: print-column-names-cat
+cat(colnames(dfhw), sep = ",\n")
+```
+
+```{r}
+#| label: rename-id-column
+dfhw <- dfhw %>%
+    rename(id = "X")
+```
+
+```{r}
+#| label: create-pro-comments
+pro_comments <- dfhw %>%
+    select(c(id, pros)) %>%
+    filter(!is.na(pros)) %>%
+    rename('comments' = 'pros')
+```
+
+```{r}
+#| label: create-con-comments
+con_comments <- dfhw %>%
+    select(c(id, cons)) %>%
+    filter(!is.na(cons)) %>%
+    rename('comments' = 'cons')
+```
+
+## Cleaning Comments
+```{r}
+#| label: remove-replacement-character
+pro_comments <- pro_comments %>%
+  as_tibble() %>%
+  mutate(comments = str_replace_all(comments, "\uFFFD", ""))
+
+con_comments <- con_comments %>%
+  as_tibble() %>%
+  mutate(comments = str_replace_all(comments, "\uFFFD", ""))
+```
+
+```{r}
+#| label: lowercase-comments
+#Converting to lower case for simplicity
+
+pro_comments <- pro_comments %>%
+    mutate(comments = tolower(comments))
+
+con_comments <- con_comments %>%
+    mutate(comments = tolower(comments))
+```
+
+```{r}
+#| label: remove-line-breaks
+#Removing all line breaks
+
+pro_comments$comments <- gsub("[\r\n]", "", pro_comments$comments)
+con_comments$comments <- gsub("[\r\n]", "", con_comments$comments)
+
+pro_comments <- pro_comments %>%
+    select(id, comments) %>%
+    na.omit()
+
+con_comments <- con_comments %>%
+    select(id, comments) %>%
+    na.omit()
+```
+
+# Topic Creation
+
+We will create topics for the following: - Benefits-Health - Benefits-PTO - Campus Facilities - Career Advancement - Compensation - Direct Manager - Diversity - Hire Quality - Job Stability - Longevity/Tenure - Org Impact - Org Values - Safety - Training + L&D - Travel Expectations - Upper Management - Work-Life Balance - Work Configuration - Work Style + Pace - Work Variety
+
+```{r}
+#| label: start-timer
+#To know about how long it will take to run. (After running everything, we will create `end_time <- now()` along with `print(difftime(end_time, start_time))` as the last line of code.)
+
+start_time <- now()
+```
+
+```{r}
+#| label: classify-benefits-health
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### BENEFITS-HEALTH ################################################## -->
+
+benefits_health <- c('\\brx\\b', #Gets the word "rx" and nothing else
+                     '^.*medic.*$', #Gets medic, medicine, medical, etc.
+                     '(?=.*bene)(?=.*(?:health))', #Gets benefits, beneficial, benefit, etc. but only if it occurs with health, healthy, healthcare, in the same comment
+                     '(?=.*coverage)(?=.*(?:medic|deduct|prescrip|insur|drug|health|dependent))', #Gets coverage, overages, etc. as long as some form of medic, deduct, prescription, etc. occur in the same comment
+                     '\\b(?:health\\W+(?:\\w+\\W+){0,1}?care)\\b', #Gets health care or healthcare (e.g. health and care must occur within one word)
+                     '\\bhealth\\s?care\\b', #Gets the word "healthcare" or "health care" as the \\s? indicates zero or one whitespace character.
+                     '\\b(?:medical\\W+(?:\\w+\\W+){0,3}?benefits|benefits\\W+(?:\\w+\\W+){0,3}?medical)\\b', #Gets medical benefits or benefits medical as long as they occur within 3 word of each other.
+                     '(?=.*insur)(?=.*(?:medic|dental|life|vision|supplement|disabl))',
+                     '\\b(?:insurance\\W+(?:\\w+\\W+){0,1}?premium)\\b',
+                     '\\binsurance\\b'
+                     )
+
+benefits_health_pattern <- paste(benefits_health, collapse = "|") #Puts everything from what's assembled in `benefits` into a pattern to search for.
+
+benefits_health_pro_comments <- as.data.frame(
+    pro_comments[grep(benefits_health_pattern, pro_comments$comments, value = FALSE, perl = TRUE),]) #Takes created pattern and searches over the entire column of "comments" in the comments_df
+
+benefits_health_con_comments <- as.data.frame(
+    con_comments[grep(benefits_health_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_comments %>%
+    mutate(
+        benefits_health = ifelse(
+        comments %in% benefits_health_pro_comments$comments, "Y", "N")) #Creates a new object, TEST, from comments_df. If any of the comments in the "comments" column match (%in%) the comments exactly, they get a "Y". If not they get a "N" in the new "benefits" column
+
+con_test <- con_comments %>%
+    mutate(
+        benefits_health = ifelse(
+            comments %in% benefits_health_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-benefits-pto
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### BENEFITS-PTO ##################################################### -->
+
+benefits_pto <- c('^.*vacation.*$',
+                  '\\bpto\\b',
+                  '\\bpaid\\stime\\soff\\b'
+                  )
+
+benefits_pto_pattern <- paste(benefits_pto, collapse = "|")
+
+benefits_pto_pro_comments <- as.data.frame(
+    pro_comments[grep(benefits_pto_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+benefits_pto_con_comments <- as.data.frame(
+    con_comments[grep(benefits_pto_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        benefits_pto = ifelse(
+        comments %in% benefits_pto_pro_comments$comments, "Y", "N")) #Modifies existing TEST object to ensure any of the comments in the "comments" column match (%in%) the comments exactly get a "Y". If not they get a "N" in the new "compensation" column
+
+con_test <- con_test %>%
+    mutate(
+        benefits_pto = ifelse(
+            comments %in% benefits_pto_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-campus-facilities
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### CAMPUS-FACILITIES ################################################ -->
+campus <- c('\\bhq\\b',
+            '\\boffice\\b',
+            '^.*facilit.*$',
+            '^.*cafe.*$',
+            '^.*gym.*$',
+            '(?=.*clean)(?=.*(?:facilit|office|building|hq|headquarters))',
+            '(?=.*comfortable)(?=.*(?:facilit|office|building|hq|headquarters))',
+            '\\b(?:fitness\\W+(?:\\w+\\W+){0,1}?center)\\b'
+            )
+
+campus_pattern <- paste(campus, collapse = "|")
+
+campus_pro_comments <- as.data.frame(
+    pro_comments[grep(campus_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+campus_con_comments <- as.data.frame(
+    con_comments[grep(campus_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        campus = ifelse(
+            comments %in% campus_pro_comments$comments, "Y", "N"))
+
+con_test <- con_test %>%
+    mutate(
+        campus = ifelse(
+            comments %in% campus_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-career-advancement
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### CAREER-ADVANCEMENT ############################################### -->
+advancement <- c('\\btransfer\\b',
+                 '\\bupward\\b',
+                 '^.*promote.*$',
+                 '^.*advance.*$',
+                 '^.*mobil.*$',
+                 '^.*internal.*$',
+                 '^.*grow.*$',
+                 '(?=.*move)(?=.*(?:around))',
+                 '(?=.*opportunities)(?=.*(?:within|internal|growth))'
+                 )
+
+advancement_pattern <- paste(advancement, collapse = "|")
+
+advancement_pro_comments <- as.data.frame(
+    pro_comments[grep(advancement_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+advancement_con_comments <- as.data.frame(
+    con_comments[grep(advancement_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        advancement = ifelse(
+            comments %in% advancement_pro_comments$comments, "Y", "N"))
+
+con_test <- con_test %>%
+    mutate(
+        advancement = ifelse(
+            comments %in% advancement_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-compensation
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--################################# COMPENSATION ######################################################## -->
+
+compensation <- c('\\b401k\\b',
+                  '\\bwage\\b',
+                  '\\bpay\\b',
+                  '^.*compen.*$',
+                  '^.*salar.*$',
+                  '^.*incent.*$',
+                  '^.*rate.*$',
+                  '^.*money.*$'
+                  )
+ 
+compensation_pattern <- paste(compensation, collapse = "|")
+
+compensation_pro_comments <- as.data.frame(
+    pro_comments[grep(compensation_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+compensation_con_comments <- as.data.frame(
+    con_comments[grep(compensation_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        compensation = ifelse(
+            comments %in% compensation_pro_comments$comments, "Y", "N"))
+
+con_test <- con_test %>%
+    mutate(
+        compensation = ifelse(
+            comments %in% compensation_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-direct-manager
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### DIRECT-MANAGER ################################################### -->
+
+manager <- c('\\bboss\\b',
+             '\\bautonomy\\b',
+             '^.*manager.*$',
+             '^.*supervisor.*$',
+             '^.*interfere.*$',
+             '(?=.*support)(?=.*(?:boss|manager|supervisor|mentor))'
+             )
+
+manager_pattern <- paste(manager, collapse = "|")
+
+manager_pro_comments <- as.data.frame(
+    pro_comments[grep(manager_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+manager_con_comments <- as.data.frame(
+    con_comments[grep(manager_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        manager = ifelse(
+            comments %in% manager_pro_comments$comments, "Y", "N"))
+
+con_test <- con_test %>%
+    mutate(
+        manager = ifelse(
+            comments %in% manager_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-diversity
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### DIVERSITY ######################################################## -->
+
+diversity <- c('\\bDEI\\b',
+             '\\bdiversity\\b',
+             '\\bveteran\\b',
+             '\\bLGBT\\b',
+             '\\bgender\\b',
+             '^.*rac.*$',
+             '(?=.*sexual)(?=.*(?:orientation))'
+             )
+
+diversity_pattern <- paste(diversity, collapse = "|")
+
+diversity_pro_comments <- as.data.frame(
+    pro_comments[grep(diversity_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+diversity_con_comments <- as.data.frame(
+    con_comments[grep(diversity_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        diversity = ifelse(
+            comments %in% diversity_pro_comments$comments, "Y", "N"))
+
+con_test <- con_test %>%
+    mutate(
+        diversity = ifelse(
+            comments %in% diversity_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-hire-quality
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### HIRE-QUALITY ##################################################### -->
+
+hire_quality <- c('\\bsmart\\b',
+                  '^.*hir.*$',
+                  '^.*talent.*$'
+                  )
+
+hire_quality_pattern <- paste(hire_quality, collapse = "|")
+
+hire_quality_pro_comments <- as.data.frame(
+    pro_comments[grep(hire_quality_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+hire_quality_con_comments <- as.data.frame(
+    con_comments[grep(hire_quality_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        hire_quality = ifelse(
+            comments %in% hire_quality_pro_comments$comments, "Y", "N"))
+
+con_test <- con_test %>%
+    mutate(
+        hire_quality = ifelse(
+            comments %in% hire_quality_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-job-stability
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### JOB-STABILITY #################################################### -->
+
+stability <- c('\\bdownturn\\b',
+               '\\brecession\\b',
+               '^.*secur.*$',
+               '^.*layoff.*$',
+               '^.*furlough.*$',
+               '^.*outsourc.*$',
+               '^.*stab.*$',
+               '(?=.*diversif.$)(?=.*(?:portfolio|products|offerings))'
+               )
+
+stability_pattern <- paste(stability, collapse = "|")
+
+stability_pro_comments <- as.data.frame(
+    pro_comments[grep(stability_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+stability_con_comments <- as.data.frame(
+    con_comments[grep(stability_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        stability = ifelse(
+            comments %in% stability_pro_comments$comments, "Y", "N"))
+
+con_test <- con_test %>%
+    mutate(
+        stability = ifelse(
+            comments %in% stability_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-longevity
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### LONGEVITY/TENURE ################################################# -->
+
+longevity <- c('\\byears\\b',
+               '\\battrition\\b',
+               '\\bturnover\\b',
+               '^.*tenure.*$'
+               )
+
+longevity_pattern <- paste(longevity, collapse = "|")
+
+longevity_pro_comments <- as.data.frame(
+    pro_comments[grep(longevity_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+longevity_con_comments <- as.data.frame(
+    con_comments[grep(longevity_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        longevity = ifelse(
+            comments %in% longevity_pro_comments$comments, "Y", "N"))
+
+con_test <- con_test %>%
+    mutate(
+        longevity = ifelse(
+            comments %in% longevity_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-org-impact
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### ORG-IMPACT ####################################################### -->
+
+impact <- c('\\bglobal\\b',
+            '\\bcutting-?edge\\b',
+            '^.*excit.*$',
+            '^.*innovat.*$'
+            )
+
+impact_pattern <- paste(impact, collapse = "|")
+
+impact_pro_comments <- as.data.frame(
+    pro_comments[grep(impact_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+impact_con_comments <- as.data.frame(
+    con_comments[grep(impact_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        impact = ifelse(
+            comments %in% impact_pro_comments$comments, "Y", "N"))
+
+con_test <- con_test %>%
+    mutate(
+        impact = ifelse(
+            comments %in% impact_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-org-values
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### ORG-VALUES ####################################################### -->
+
+values <- c('\\bmission\\b',
+            '\\bmission-driven\\b',
+            '\\bvalues\\b',
+            '\\bvalues-driven\\b',
+            '\\brewarding\\b',
+            '\\batmospher\\b',
+            '\\btoxic\\b',
+            '^.*ethic.*$',
+            '^.*cultur.*$'
+            )
+
+values_pattern <- paste(values, collapse = "|")
+
+values_pro_comments <- as.data.frame(
+    pro_comments[grep(values_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+values_con_comments <- as.data.frame(
+    con_comments[grep(values_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        values = ifelse(
+            comments %in% values_pro_comments$comments, "Y", "N"))
+
+con_test <- con_test %>%
+    mutate(
+        values = ifelse(
+            comments %in% values_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-safety
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### SAFETY ########################################################### -->
+
+safety <- c('\\bequip\\b',
+            '^.*safe.*$',
+            '^.*protectiv.*$',
+            '^.*hazard.*$',
+            '^.*risk.*$'
+            )
+
+safety_pattern <- paste(safety, collapse = "|")
+
+safety_pro_comments <- as.data.frame(
+    pro_comments[grep(safety_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+safety_con_comments <- as.data.frame(
+    con_comments[grep(safety_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        safety = ifelse(
+            comments %in% safety_pro_comments$comments, "Y", "N"))
+
+con_test <- con_test %>%
+    mutate(
+        safety = ifelse(
+            comments %in% safety_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-training-landd
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### TRAINING-+-L&D ################################################### -->
+
+training <- c('^.*train.*$',
+            '^.*resource.*$',
+            '^.*develop.*$',
+            '^.*skill.*$',
+            '(?=.*continuous)(?=.*(?:improvement))'
+            )
+
+training_pattern <- paste(training, collapse = "|")
+
+training_pro_comments <- as.data.frame(
+    pro_comments[grep(training_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+training_con_comments <- as.data.frame(
+    con_comments[grep(training_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        training = ifelse(
+            comments %in% training_pro_comments$comments, "Y", "N"))
+
+con_test <- con_test %>%
+    mutate(
+        training = ifelse(
+            comments %in% training_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-travel-expectations
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### TRAVEL-EXPECTATIONS ############################################## -->
+
+travel <- c('^.*travel.*$',
+            '^.*fly.*$',
+            '^.*relocat.*$',
+            '(?=.*client)(?=.*(?:site))'
+            )
+
+travel_pattern <- paste(travel, collapse = "|")
+
+travel_pro_comments <- as.data.frame(
+    pro_comments[grep(travel_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+travel_con_comments <- as.data.frame(
+    con_comments[grep(travel_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        travel = ifelse(
+            comments %in% travel_pro_comments$comments, "Y", "N"))
+
+con_test <- con_test %>%
+    mutate(
+        travel = ifelse(
+            comments %in% travel_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-upper-management
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### UPPER-MANAGEMENT ################################################# -->
+
+upper_mgmt <- c('\\bCEO\\b',
+                '\\bsenior\\b',
+                '^.*treat.*$',
+                '^.*exec.*$',
+                '^.*bureaucra.*$',
+                '^.*politic.*$',
+                '\\bwell-?run\\b',
+                '\\bC-?suite\\b',
+                '\\bopen-?door\\b'
+                )
+
+upper_mgmt_pattern <- paste(upper_mgmt, collapse = "|")
+
+upper_mgmt_pro_comments <- as.data.frame(
+    pro_comments[grep(upper_mgmt_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+upper_mgmt_con_comments <- as.data.frame(
+    con_comments[grep(upper_mgmt_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        upper_mgmt = ifelse(
+            comments %in% upper_mgmt_pro_comments$comments, "Y", "N"))
+
+con_test <- con_test %>%
+    mutate(
+        upper_mgmt = ifelse(
+            comments %in% upper_mgmt_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-work-life-balance
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### WORK-LIFE-BALANCE ################################################# -->
+
+balance <- c('\\bhours\\b',
+             '\\bfamily\\b',
+             '\\bwork-?life\\b',
+             '(?=.*balance.$)(?=.*(?:compromise|family|life|work|long))'
+                )
+
+balance_pattern <- paste(balance, collapse = "|")
+
+balance_pro_comments <- as.data.frame(
+    pro_comments[grep(balance_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+balance_con_comments <- as.data.frame(
+    con_comments[grep(balance_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        balance = ifelse(
+            comments %in% balance_pro_comments$comments, "Y", "N"))
+
+con_test <- con_test %>%
+    mutate(
+        balance = ifelse(
+            comments %in% balance_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-work-configuration
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### WORK-CONFIGURATION ################################################# -->
+
+work_config <- c('\\bhome\\b',
+             '\\bwfh\\b',
+             '^.*commut.*$',
+             '^.*flex.*$',
+             '^.*remote.*$',
+             '\\bwork\\sfrom\\shome\\b'
+                )
+
+work_config_pattern <- paste(work_config, collapse = "|")
+
+work_config_pro_comments <- as.data.frame(
+    pro_comments[grep(work_config_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+work_config_con_comments <- as.data.frame(
+    con_comments[grep(work_config_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        work_config = ifelse(
+            comments %in% work_config_pro_comments$comments, "Y", "N"))
+
+con_test <- con_test %>%
+    mutate(
+        work_config = ifelse(
+            comments %in% work_config_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-work-style-pace
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### WORK-STYLE-/-PACE ################################################ -->
+
+work_style <- c('\\bcompetitive\\b',
+                '\\bweekend\\b',
+                '\\bpressure\\b',
+                '\\bover-?time\\b',
+                '\\bfast-?paced\\b',
+                '\\bhigh-?stakes\\b',
+                '\\blaid-?back\\b',
+                '^.*challeng.*$',
+                '^.*stress.*$',
+                '^.*demand.*$'
+                )
+
+work_style_pattern <- paste(work_style, collapse = "|")
+
+work_style_pro_comments <- as.data.frame(
+    pro_comments[grep(work_style_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+work_style_con_comments <- as.data.frame(
+    con_comments[grep(work_style_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        work_style = ifelse(
+            comments %in% work_style_pro_comments$comments, "Y", "N"))
+
+con_test <- con_test %>%
+    mutate(
+        work_style = ifelse(
+            comments %in% work_style_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-work-variety
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--#################################### WORK-STYLE-/-PACE ################################################ -->
+
+work_variety <- c('\\brepetitive\\b',
+                '^.*varie.*$',
+                '(?=.*try)(?=.*(?:new))'
+                )
+
+work_variety_pattern <- paste(work_variety, collapse = "|")
+
+work_variety_pro_comments <- as.data.frame(
+    pro_comments[grep(work_variety_pattern, pro_comments$comments, value = FALSE, perl = TRUE),])
+
+work_variety_con_comments <- as.data.frame(
+    con_comments[grep(work_variety_pattern, con_comments$comments, value = FALSE, perl = TRUE),])
+
+pro_test <- pro_test %>%
+    mutate(
+        work_variety = ifelse(
+            comments %in% work_variety_pro_comments$comments, "Y", "N"))
+
+con_test <- con_test %>%
+    mutate(
+        work_variety = ifelse(
+            comments %in% work_variety_con_comments$comments, "Y", "N"))
+```
+
+```{r}
+#| label: classify-other-and-stop-timer
+#' <!--####################################################################################################### -->
+#' <!--####################################################################################################### -->
+#' <!--################################ OTHER ################################################################ -->
+
+pro_test <- pro_test %>%
+    mutate(Other = apply(pro_test, 1, function(y){ ifelse("Y" %in% y, "N", "Y")}))
+
+con_test <- con_test %>%
+    mutate(Other = apply(con_test, 1, function(y){ ifelse("Y" %in% y, "N", "Y")}))
+
+end_time <- now()
+
+print(difftime(end_time, start_time))
+```
+
+```{r}
+#| label: export-excel-reports
+##################################
+# Pro Comment Report
+##################################
+
+#Creating df for header
+INTRO <- c("Honeywell",
+
+         "Data Source: Glassdoor",
+
+         "Data As Of: Q3 2026",
+
+         "Prepared on: 7/19/2026",
+
+         "Prepared by: Alex Brown")
+
+prowb <- openxlsx::createWorkbook() #Create workbook
+
+
+#Comment Report
+addWorksheet(prowb, "Pro Comment Report") #name Excel workshee
+
+writeData(prowb, "Pro Comment Report", INTRO) #Write your INTRO
+
+
+#Create style
+style1 <- createStyle(fontColour = "#000080", textDecoration = "Bold") #Choosing font color and making it bold.
+
+addStyle(prowb, style = style1, rows= 1:5, cols = 1, sheet = "Pro Comment Report") #Adding style to worksheet.
+
+writeData(prowb, "Pro Comment Report", pro_test, startRow = 8) #Putting DF into sheet under your writing (row 8)
+
+hs1 <- createStyle(textDecoration = "Bold") #Creating new style for heading
+
+addStyle(prowb, style = hs1, rows = 8, cols = 1:nrow(pro_test), sheet = "Pro Comment Report") #Telling it where to go
+
+
+#Freeze Panes
+freezePane(prowb, "Pro Comment Report", firstActiveRow = 9) #Freezing those panes
+
+
+#Add filter
+addFilter(prowb, "Pro Comment Report", row = 8, cols = 1:nrow(pro_test)) #Adding filter.
+
+saveWorkbook(prowb, paste0("~/Desktop/Advanced Analytics/Pro_Comment_Report_HW4", format(floor_date(Sys.Date()-months(1), "month"), "%B_%Y") , ".xlsx"), overwrite = TRUE)
+
+# Con Comment Report
+##################################
+
+#Creating df for header
+conwb <- openxlsx::createWorkbook() #Create workbook
+
+#Comment Report
+addWorksheet(conwb, "Con Comment Report") #name Excel workshee
+
+writeData(conwb, "Con Comment Report", INTRO) #Write your INTRO
+
+#Create style
+style1 <- createStyle(fontColour = "#000080", textDecoration = "Bold") #Choosing font color and making it bold.
+
+addStyle(conwb, style = style1, rows= 1:5, cols = 1, sheet = "Con Comment Report") #Adding style to worksheet.
+
+writeData(conwb, "Con Comment Report", con_test, startRow = 8) #Putting DF into sheet under your writing (row 8)
+
+hs1 <- createStyle(textDecoration = "Bold") #Creating new style for heading
+
+addStyle(conwb, style = hs1, rows = 8, cols = 1:nrow(con_test), sheet = "Con Comment Report") #Telling it where to go
+
+
+#Freeze Panes
+freezePane(conwb, "Con Comment Report", firstActiveRow = 9) #Freezing those panes
+
+
+#Add filter
+addFilter(conwb, "Con Comment Report", row = 8, cols = 1:nrow(con_test)) #Adding filter.
+
+saveWorkbook(conwb, paste0("~/Desktop/Advanced Analytics/Con_Comment_Report_HW4", format(floor_date(Sys.Date()-months(1), "month"), "%B_%Y") , ".xlsx"), overwrite = TRUE)
+```

@@ -1,0 +1,718 @@
+---
+title: "Class 3 HW - Alex Brown"
+format: html
+---
+
+#Loading Packages
+
+```{r}
+#| label: load-packages
+#| include: false
+tryCatch(
+  require(pacman),
+  finally = utils:::install.packages(pkgs = "pacman", repos = "http://cran.r-project.org")
+)
+
+pacman::p_load(
+  digest, readxl, readr, dplyr, tidyr, ggplot2, knitr, MASS,
+  RCurl, DT, modelr, broom, purrr, pROC, data.table, VIM,
+  gridExtra, Metrics, randomForest, e1071, corrplot, DMwR2,
+  rsample, skimr, psych, conflicted, tree, tidymodels, janitor,
+  GGally, tidyquant, doParallel, Boruta, correlationfunnel,
+  naniar, plotly, themis, questionr, tidylog, lubridate, corrr, vip
+)
+
+install_load_packages <- function(packages) {
+  installed <- rownames(installed.packages())
+  missing   <- setdiff(packages, installed)
+  if (length(missing) > 0) install.packages(missing, dependencies = TRUE)
+  suppressPackageStartupMessages(
+    invisible(lapply(packages, require, character.only = TRUE))
+  )
+}
+
+install_load_packages(c(
+  "tidymodels", "plotly", "tidylog"
+))
+
+for (f in getNamespaceExports("tidylog")) {
+  conflicted::conflict_prefer(f, "tidylog", quiet = TRUE)
+}
+```
+
+#Loading Dataset
+
+```{r}
+#| label: load-dataset
+dfhw <- read_excel('~/Desktop/Advanced Analytics/R Project Folder/00_Data/WA_Fn-UseC_-HR-Employee-Attrition.xlsx') %>% #importing data file
+    mutate(across(where(is.character), as.factor))
+```
+
+#Initial Data Manipulation
+```{r}
+#| label: add-id variable
+
+dfhw <- dfhw %>%
+  mutate(ID = row_number()) %>%
+  select(ID, everything())
+```
+```{r}
+#| label: clean-names
+#| include: false
+dfhw <- dfhw %>%
+  clean_names()
+cat(colnames(dfhw), sep = ",\n")
+```
+
+#Exploratory Data Analysis
+```{r}
+#| label: overview-data
+#| include: false
+cat("Dataset Dimensions:", nrow(dfhw), "rows ×", ncol(dfhw), "columns\n\n") #count data rows and columns
+glimpse(dfhw)
+```
+Looks like "employee_number", "standard_hours", and "over18" are constants across all values, which doesn't offer predictive value. I'll remove from the model.
+```{r}
+dfhw <- dfhw %>% select(-employee_count, -standard_hours, -over18)
+```
+```{r}
+#| label: check-duplicates-id
+which(duplicated(dfhw$employee_number))
+```
+No duplicate employee ID's -- woohoo!
+```{r}
+#| label: check-multicollinearity
+cols <- c(2,5,7:8,10:11,13:15,17,19:21,23:33) #numeric variable column numbers
+dfhw_num <- dfhw[cols]
+cor <- cor(dfhw_num) #creating correlation matrix
+cor_long <- as.data.frame(as.table(cor)) %>%
+  filter(as.numeric(Var1) <= as.numeric(Var2))
+install.packages("plotly")
+library(plotly) 
+conflicts_prefer(graphics::layout)
+plot_ly( #plotting correlation matrix as a heatmap
+  data = cor_long,
+  x = ~Var2,
+  y = ~Var1,
+  z = ~Freq,
+  text = ~round(Freq, 2), 
+  type = "heatmap",
+  colorscale = list(
+    c(0, "blue"),  # Minimum correlation (-1)
+    c(0.5, "white"), 
+    c(1, "red")  # Maximum correlation (1)
+  ),
+  zmin = -1,  # Set the minimum value of the color bar
+  zmax = 1,   # Set the maximum value of the color bar
+  showscale = TRUE
+)
+```
+Multicollinearity looks like it could be a concern, so I will look into that further.
+```{r}
+dfhw_num <- as.data.frame(dfhw_num)
+model <- lm(dfhw_num[, 1] ~ ., data = dfhw_num)
+library(car)
+vif(model)
+```
+Yes, monthly_income and job_level suffer from multicollinearity.
+
+#Pre-Processing
+```{r}
+#| label: factors with levels
+dfhw <- dfhw %>%
+  mutate(
+    business_travel = factor(business_travel,
+                            levels = c("Non-Travel", 
+                                       "Travel_Rarely", 
+                                       "Travel_Frequently")),
+    education = as.factor(case_when(education == 1 ~ "Below College",
+                                         education == 2 ~ "College",
+                                         education == 3 ~ "Bachelor",
+                                         education == 4 ~ "Master",
+                                         education == 5 ~ "Doctor")))
+```
+#Splitting the Data
+```{r}
+#| label: data-split
+set.seed(42)
+data_split <- initial_split(dfhw, strata = attrition, prop = 0.75)
+train_data <- training(data_split)
+test_data  <- testing(data_split)
+```
+```{r}
+#| label: confirm-similar-prop-split
+tabyl(dfhw$attrition) %>%
+    adorn_totals("row") %>%
+    adorn_pct_formatting()
+tabyl(train_data$attrition) %>%
+    adorn_totals("row") %>%
+    adorn_pct_formatting()
+tabyl(test_data$attrition) %>%
+    adorn_totals("row") %>%
+    adorn_pct_formatting()
+```
+Looks like a nice split!
+#Boruta
+```{r}
+#| label: correlation-funnel-data-and-plot
+conflicts_prefer(correlationfunnel::correlate)
+hr_data_tbl <- train_data %>% drop_na()
+hr_corr_tbl <- hr_data_tbl %>%
+  select(
+    -employee_number,
+    -id
+  ) %>%
+  binarize(n_bins = 5, thresh_infreq = 0.01, name_infreq = "OTHER", one_hot = TRUE) %>%
+  correlate(attrition__Yes)
+hr_corr_tbl %>%
+  plot_correlation_funnel() %>%
+  ggplotly()
+```
+```{r}
+#| label: boruta-run
+#| cache: true
+set.seed(42)
+boruta_df <- train_data %>%
+  select(
+    -employee_number,
+    -id
+  )
+ # mutate(across(where(is.character), as.factor)) -- already done when file was read in
+boruta_train <- Boruta(attrition ~ ., data = boruta_df, doTrace = 0)
+print(boruta_train)
+```
+```{r}
+#| label: boruta-viz
+plot(boruta_train, xlab = "", xaxt = "n")
+lz     <- lapply(1:ncol(boruta_train$ImpHistory), function(i)
+  boruta_train$ImpHistory[is.finite(boruta_train$ImpHistory[, i]), i])
+names(lz) <- colnames(boruta_train$ImpHistory)
+Labels    <- sort(sapply(lz, median))
+axis(side = 1, las = 2, labels = names(Labels),
+     at = 1:ncol(boruta_train$ImpHistory), cex.axis = 0.7)
+```
+```{r}
+#| label: boruta-final
+final_boruta <- TentativeRoughFix(boruta_train)
+print(final_boruta)
+cat(getSelectedAttributes(final_boruta, withTentative = FALSE), sep = "\n") #confirming which were selected
+boruta_final <- boruta_df %>% select(attrition, age, business_travel, distance_from_home, environment_satisfaction, job_involvement, job_level, job_role, marital_status, monthly_income, num_companies_worked, over_time, stock_option_level, total_working_years, work_life_balance, years_at_company, years_in_current_role, years_with_curr_manager)
+```
+#Create CV-Folds in Training Data
+```{r}
+#| label: training-data-cv-folds
+set.seed(42)
+train_fold <- vfold_cv(train_data, v = 10, strata = "attrition")
+boruta_fold <- vfold_cv(boruta_final, v = 10, strata = "attrition")
+```
+#Identify Skewed Features
+```{r}
+#| label: skewed_hist
+plot_hist_facet <- function(data, fct_reorder = FALSE, fct_rev = FALSE,
+                            bins = 10, fill = palette_light()[[3]],
+                            color = "white", ncol = 5, scale = "free") {
+
+  # pivot_longer replaces the deprecated gather() call from the original
+  data_factored <- data %>%
+    mutate(across(where(is.character), as.factor)) %>%
+    mutate(across(where(is.factor),   as.numeric)) %>%
+    pivot_longer(everything(), names_to = "key", values_to = "value")
+
+  if (fct_reorder) {
+    data_factored <- data_factored %>%
+      mutate(key = as.character(key) %>% as.factor())
+  }
+
+  if (fct_rev) {
+    data_factored <- data_factored %>% mutate(key = fct_rev(key))
+  }
+
+  g <- data_factored %>%
+    ggplot(aes(x = value, group = key)) +
+    geom_histogram(bins = bins, fill = fill, color = color) +
+    facet_wrap(~ key, ncol = ncol, scale = scale) +
+    theme_tq()
+
+  return(g)
+}
+boruta_final %>%
+    select(where(is.numeric)) %>%           # drop categorical (histogram needs numeric)
+    plot_hist_facet()
+```
+```{r}
+factor_vars <- c("job_level", "stock_option_level") #already factorized
+ordinal_likert_vars <- c(
+  "education",
+  "environment_satisfaction",
+  "job_involvement",
+  "job_satisfaction",
+  "performance_rating",
+  "relationship_satisfaction",
+  "work_life_balance"
+)
+exclude_from_skew <- c(
+  "attrition",           # outcome variable — not a predictor
+  "employee_number",     # ID column
+  factor_vars,
+  ordinal_likert_vars
+)
+skewness_df <- boruta_final %>%
+  select(where(is.numeric)) %>%
+  select(-any_of(exclude_from_skew)) %>%
+  summarise(
+    across(
+      .cols = everything(),
+      .fns  = ~ {
+        x <- .x[!is.na(.x)]
+        n <- length(x)
+        m <- mean(x)
+        s <- sd(x)
+        # Guard against constant columns (s = 0) or tiny samples
+        if (s == 0 || n < 3) NA_real_ else (sum((x - m)^3) / n) / s^3
+      }
+    )
+  ) %>%
+  pivot_longer(
+    cols      = everything(),
+    names_to  = "variable",
+    values_to = "skewness"
+  ) %>%
+  arrange(desc(abs(skewness)))
+print(skewness_df, n = Inf)
+skewed_feature_names <- skewness_df %>%
+  filter(!is.na(skewness), abs(skewness) > 1) %>%
+  pull(variable)
+cat("\nVariables flagged for Yeo-Johnson (|skewness| > 1):\n")
+print(skewed_feature_names)
+```
+#Create Recipes
+```{r}
+#| label: reg-recipe
+reg_recipe <- recipe(attrition ~ ., data = boruta_final) %>%
+    step_zv(all_predictors()) %>%
+    step_nzv(all_predictors()) %>%
+    step_mutate(job_level = factor(job_level, levels = 1:5), stock_option_level = factor(stock_option_level, levels = 0:3)) %>%
+    step_novel(all_nominal_predictors()) %>%
+    step_other(all_nominal_predictors(), threshold = 0.05, other = "other_rare") %>%
+    step_YeoJohnson(all_of(skewed_feature_names)) %>%
+    step_dummy(all_nominal_predictors(), one_hot = FALSE) %>%
+    step_normalize(all_numeric_predictors())
+
+#| label: regression-imbalance-recipe
+reg_recipe_smote <- reg_recipe %>%
+    step_smote(attrition, over_ratio = 0.5, seed = 42)
+```
+```{r}
+#| label: making-random-forest-recipe
+rf_recipe <- recipe(attrition ~ ., data = boruta_final) %>%
+    step_nzv(all_predictors()) %>%
+    step_mutate(job_level = factor(job_level, levels = 1:5), stock_option_level = factor(stock_option_level, levels = 0:3)) %>%
+    step_novel(all_nominal_predictors()) %>%
+    step_other(all_nominal_predictors(), threshold = 0.05, other = "other_rare") %>%
+    step_zv(all_predictors())
+    # %>% step_zv(all_predictors()) -- removed those variables in an earlier step
+
+#| label: random-forest-imbalance-recipe
+rf_recipe_upsample <- rf_recipe %>%
+  step_upsample(
+    attrition,
+    over_ratio = 0.5,
+    seed       = 42
+  )
+```
+```{r}
+#| label: xgb-recipe
+xgb_recipe <- recipe(attrition ~ ., data = boruta_final) %>%
+    step_nzv(all_predictors()) %>%
+    step_mutate(job_level = factor(job_level, levels = 1:5), stock_option_level = factor(stock_option_level, levels = 0:3)) %>%
+    step_novel(all_nominal_predictors()) %>%
+    step_other(all_nominal_predictors(), threshold = 0.05, other = "other_rare") %>%
+    step_dummy(all_nominal_predictors(), one_hot = TRUE) %>%
+    step_zv(all_predictors())
+#| label: xgb-imbalance-recipe
+xgb_recipe_smote <- xgb_recipe %>%
+  step_smote(
+    attrition,
+    over_ratio = 0.5,
+    seed       = 42
+  )
+```
+#Inspect Recipes
+```{r}
+#| label: prep-reg
+reg_prepped <- prep(reg_recipe, training = boruta_final)
+print(reg_prepped)
+train_processed <- bake(reg_prepped, new_data = NULL)       # preprocessed training set
+test_processed  <- bake(reg_prepped, new_data = test_data)  # preprocessed test set
+cat("Original columns:     ", ncol(boruta_final),      "\n")
+cat("Preprocessed columns: ", ncol(train_processed), "\n")
+train_processed %>%
+  select(-attrition) %>%
+  summarise(across(everything(), class)) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "col_type") %>%
+  count(col_type)
+train_processed %>%
+  select(where(is.numeric)) %>%
+  summarise(
+    across(
+      everything(),
+      list(mean = mean, sd = sd),
+      .names = "{.col}__{.fn}"
+    )
+  ) %>%
+  pivot_longer(everything()) %>%
+  separate(name, into = c("variable", "stat"), sep = "__") %>%
+  pivot_wider(names_from = stat, values_from = value) %>%
+  arrange(desc(abs(mean))) %>%
+  head(10)
+smote_prepped  <- prep(reg_recipe_smote, training = boruta_final)
+train_smoted   <- bake(smote_prepped, new_data = NULL)
+
+cat("\nTraining rows before SMOTE:", nrow(boruta_final),   "\n")
+cat("Training rows after SMOTE: ", nrow(train_smoted), "\n")
+
+cat("\nClass distribution after SMOTE:\n")
+train_smoted %>%
+  count(attrition) %>%
+  mutate(proportion = round(n / sum(n), 3)) %>%
+  print()
+```
+```{r}
+#| label: prep_rf_recipe_upsample
+rf_recipe_upsample_prep <- rf_recipe_upsample %>%
+    prep(training = boruta_final)
+#| label: rf-recipe-bake-inspect-2
+rf_recipe_upsample_baked <- bake(rf_recipe_upsample_prep, new_data = NULL)
+rf_recipe_upsample_baked
+```
+```{r}
+#| label: prep_xgb_recipe_smote
+xgb_recipe_smote_prep <- xgb_recipe_smote %>%
+    prep(training = boruta_final)
+#| label: xgb-recipe-bake-inspect-2
+xgb_recipe_smote_baked <- bake(xgb_recipe_smote_prep, new_data = NULL)
+xgb_recipe_smote_baked
+```
+#Model Specifications
+```{r}
+#| label: reg-model-specs
+elastic_net_spec <- logistic_reg(penalty = tune(), mixture = tune()) %>%
+  set_engine("glmnet") %>%
+  set_mode("classification")
+```
+```{r}
+#| label: rf-model-specs
+rf_spec <- rand_forest(
+  trees = tune(),
+  mtry  = tune(),
+  min_n = tune()
+) %>%
+  set_engine("ranger", probability = TRUE, num.threads = 10) %>%
+  set_mode("classification")
+```
+```{r}
+#| label: xgb-model-specs
+xgb_spec <- boost_tree(
+  trees      = tune(),
+  tree_depth = tune(),
+  mtry       = tune(),
+  min_n      = tune(),
+  learn_rate = tune()
+) %>%
+  set_engine("xgboost") %>%
+  set_mode("classification")
+```
+#Create Workflows
+```{r}
+#| label: workflows
+elastic_net_wf <- workflow() %>%
+  add_recipe(reg_recipe_smote) %>%
+  add_model(elastic_net_spec)
+```
+```{r}
+rf_wf <- workflow() %>%
+    add_recipe(rf_recipe_upsample) %>%
+    add_model(rf_spec)
+```
+```{r}
+xgb_wf <- workflow() %>%
+    add_recipe(xgb_recipe_smote) %>%
+    add_model(xgb_spec)
+```
+#Tune Models
+```{r}
+#| label: tune-elastic-net
+conflict_prefer("tune", "tune")
+enet_res <- elastic_net_wf %>%
+    tune_grid(resamples = boruta_fold, grid = 25, control = control_grid(save_pred = TRUE), metrics = metric_set(roc_auc))
+enet_res %>%
+    show_best(metric = "roc_auc")
+enet_best <- enet_res %>%
+    select_best(metric = "roc_auc")
+enet_best
+enet_res %>%
+    collect_predictions()
+enet_auc <- enet_res %>%
+    collect_predictions(parameters = enet_best) %>%
+    roc_curve(attrition, .pred_Yes) %>% 
+    mutate(model = "Elastic Net")
+```
+```{r}
+#| label: tune-rf
+set.seed(42)
+rf_res <- rf_wf %>%
+    tune_grid(resamples = train_fold, grid = 25, control = control_grid(save_pred = TRUE), metrics = metric_set(roc_auc))
+rf_res %>%
+    show_best(metric = "roc_auc")
+rf_best <- rf_res %>%
+    select_best(metric = "roc_auc")
+rf_best
+rf_res %>%
+    collect_predictions()
+rf_auc <- rf_res %>%
+    collect_predictions(parameters = rf_best) %>%
+    roc_curve(attrition, .pred_Yes) %>% 
+    mutate(model = "Random Forest")
+```
+```{r}
+#| label: tune-xgb
+set.seed(42)
+xgb_res <- xgb_wf %>%
+    tune_grid(resamples = train_fold, grid = 25, control = control_grid(save_pred = TRUE), metrics = metric_set(roc_auc))
+xgb_res %>%
+    show_best(metric = "roc_auc")
+xgb_best <- xgb_res %>%
+    select_best(metric = "roc_auc")
+xgb_best
+xgb_res %>%
+    collect_predictions()
+xgb_auc <- xgb_res %>%
+    collect_predictions(parameters = xgb_best) %>%
+    roc_curve(attrition, .pred_Yes) %>% 
+    mutate(model = "XGBoost")
+```
+#Run Final Models
+##Log Reg (Elastic Net) Model
+```{r}
+#| label: elastic-net-final-workflow
+final_enet <- 
+logistic_reg(penalty = enet_best$penalty, mixture = enet_best$mixture) %>%
+  set_engine("glmnet") %>%
+  set_mode("classification")
+
+final_enet %>%
+  set_engine("glmnet") %>%
+  parsnip::fit(attrition ~ ., data = train_smoted) %>%
+    vip(geom = "point")
+
+enet_final_wf <- workflow() %>%
+  add_recipe(reg_recipe_smote) %>%
+  add_model(final_enet)
+
+enet_final_res <- enet_final_wf %>%
+  last_fit(data_split, metrics = NULL)
+
+enet_final_res %>% 
+    collect_metrics()
+
+enet_final_model <- fit(enet_final_wf, dfhw)
+tidy(enet_final_model)
+```
+
+##Random Forest Model
+```{r}
+#| label: rf-final-workflow
+final_rf <- rand_forest(mtry = rf_best$mtry, min_n = rf_best$min_n, trees = rf_best$trees) %>%
+  set_engine("ranger", num.threads = cores, importance = "impurity") |> 
+  set_mode("classification")
+
+final_rf %>%
+  set_engine("ranger", importance = "permutation") %>%
+  parsnip::fit(attrition ~ ., data = rf_recipe_upsample_baked) %>%
+    vip(geom = "point")
+
+rf_final_wf <- workflow() %>%
+  add_recipe(rf_recipe_upsample) %>%
+  add_model(final_rf)
+
+rf_final_res <- rf_final_wf %>%
+  last_fit(data_split, metrics = NULL)
+
+rf_final_res %>% 
+    collect_metrics()
+```
+##XGBoost Model
+```{r}
+#| label: xgb-final-workflow
+final_xgb <- 
+  boost_tree(learn_rate = xgb_best$learn_rate, min_n = xgb_best$min_n, mtry = xgb_best$mtry, trees = xgb_best$trees, tree_depth = xgb_best$tree_depth) |> 
+  set_engine("xgboost", num.threads = cores, importance = "impurity") |> 
+  set_mode("classification")
+
+final_xgb %>%
+  set_engine("xgboost", importance = "permutation") %>%
+  parsnip::fit(attrition ~ ., data = xgb_recipe_smote_baked) %>%
+    vip(geom = "point")
+
+xgb_final_wf <- workflow() %>%
+  add_recipe(xgb_recipe_smote) %>%
+  add_model(final_xgb)
+
+xgb_final_res <- xgb_final_wf %>%
+  last_fit(data_split, metrics = NULL)
+
+xgb_final_res %>% 
+    collect_metrics()
+```
+#Generate Predictions
+```{r}
+enet_last_fit <- enet_final_wf %>% #evaluating logistic model on test set
+  last_fit(data_split)
+enet_last_fit
+enet_test_performance <- enet_last_fit %>% #collecting metrics
+    collect_metrics()
+enet_test_performance
+enet_test_predictions <- enet_last_fit %>% #collecting predictions
+    collect_predictions()
+enet_test_predictions
+```
+```{r}
+#| label: logistic-reg-viz
+enet_test_predictions %>% #plotting ROC curve
+  roc_curve(attrition, .pred_Yes) %>%
+  ggplot(aes(x = 1 - specificity, y = sensitivity)) +
+  geom_line(linewidth = 1.5, color = "midnightblue") +
+  geom_abline(lty = 2, alpha = 0.5, color = "gray50", linewidth = 1.2)
+
+library(scales) #plotting PR curve
+conflicts_prefer(ggplot2::margin)
+prevalence <- mean(test_data$attrition == "Yes")
+pr_auc_val <- enet_test_predictions %>%
+  pr_auc(attrition, .pred_Yes) %>%
+  pull(.estimate) %>%
+  round(3)
+enet_test_predictions %>%
+  pr_curve(attrition, .pred_Yes) %>%            # ← .pred_Yes, not .pred_No
+  ggplot(aes(x = recall, y = precision)) +
+
+  # No-skill baseline
+  geom_hline(
+    yintercept = prevalence,
+    linetype   = "dashed",
+    color      = "grey55",
+    linewidth  = 0.7
+  ) +
+  annotate(
+    "text",
+    x        = 0.02,
+    y        = prevalence + 0.035,
+    label    = paste0("No-skill baseline (", round(prevalence, 2), ")"),
+    hjust    = 0,
+    size     = 3.3,
+    color    = "grey45"
+  ) +
+
+  # Shaded area under the curve
+  geom_area(fill = "#2c7bb6", alpha = 0.12) +
+
+  # The curve itself
+  geom_path(color = "#2c7bb6", linewidth = 1.1) +
+
+  # PR-AUC label
+  annotate(
+    "text",
+    x        = 0.65,
+    y        = 0.93,
+    label    = paste0("PR-AUC = ", pr_auc_val),
+    hjust    = 0,
+    size     = 4.2,
+    fontface = "bold",
+    color    = "#2c7bb6"
+  ) +
+
+  scale_x_continuous(
+    labels = percent_format(accuracy = 1),
+    limits = c(0, 1),
+    expand = c(0.01, 0)
+  ) +
+  scale_y_continuous(
+    labels = percent_format(accuracy = 1),
+    limits = c(0, 1),
+    expand = c(0.01, 0)
+  ) +
+  labs(
+    title    = "Precision–Recall Curve: Logistic Regression",
+    subtitle = "Event = Attrition (Yes) | IBM HR dataset",
+    x        = "Recall  (share of true leavers identified)",
+    y        = "Precision  (share of flagged employees who actually left)",
+    caption  = "Dashed line = no-skill baseline at positive class prevalence (~16%)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title       = element_text(face = "bold"),
+    plot.subtitle    = element_text(color = "grey40", margin = margin(b = 8)),
+    plot.caption     = element_text(color = "grey50", size = 9),
+    panel.grid.minor = element_blank(),
+    axis.title.x     = element_text(margin = margin(t = 8)),
+    axis.title.y     = element_text(margin = margin(r = 8))
+  )
+```
+```{r}
+#| label: logistic-conf-mat
+library(yardstick)
+conflicts_prefer(yardstick::spec)
+
+enet_test_predictions %>%
+    conf_mat(truth = attrition, estimate = .pred_class)
+```
+```{r}
+#| label: rf-test-predictions
+rf_test_predictions <- rf_final_res %>% 
+    collect_predictions()
+rf_test_predictions
+
+#| label: rf-conf-mat #would not render using conf_mat
+table(
+  Prediction = rf_test_predictions$.pred_class,
+  Truth = rf_test_predictions$attrition
+)
+
+```
+```{r}
+#| label: xgb-test-predictions
+xgb_test_predictions <- xgb_final_res %>% 
+    collect_predictions()
+xgb_test_predictions
+
+#| label: xgb-conf-mat #would not render using conf_mat
+table(
+  Prediction = xgb_test_predictions$.pred_class,
+  Truth = xgb_test_predictions$attrition
+)
+```
+#Compare Models
+```{r}
+#| label: compare-ROC-rf-vs-xgb
+bind_rows(rf_auc, xgb_auc) %>%
+    ggplot(aes(x = 1 - specificity, y = sensitivity, col = model)) + 
+    geom_path(lwd = 1.5, alpha = 0.8) +
+    geom_abline(lty = 3) + 
+    coord_equal() + 
+    scale_color_viridis_d(option = "plasma", end = .6)
+
+#| label: compare-ROC-enet-vs-roc
+bind_rows(enet_auc, rf_auc) %>%
+    ggplot(aes(x = 1 - specificity, y = sensitivity, col = model)) + 
+    geom_path(lwd = 1.5, alpha = 0.8) +
+    geom_abline(lty = 3) + 
+    coord_equal() + 
+    scale_color_viridis_d(option = "plasma", end = .6)
+
+#| label: compare-ROC-enet-vs-xgb
+bind_rows(enet_auc, xgb_auc) %>%
+    ggplot(aes(x = 1 - specificity, y = sensitivity, col = model)) + 
+    geom_path(lwd = 1.5, alpha = 0.8) +
+    geom_abline(lty = 3) + 
+    coord_equal() + 
+    scale_color_viridis_d(option = "plasma", end = .6)
+```

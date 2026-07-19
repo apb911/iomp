@@ -1,0 +1,306 @@
+---
+title: "Class 1_HW"
+author: "Alex Brown"
+date: "2026-05-29"
+output: word_document
+---
+
+```{r}
+tryCatch(require(pacman),finally=utils:::install.packages(pkgs='pacman',repos='http://cran.r-project.org'));
+require(pacman)
+pacman::p_load(Hmisc,
+               checkmate,
+               corrr,
+               conflicted,
+               readxl,
+               dplyr,
+               tidyr,
+               ggplot2,
+               knitr,
+               evaluate,
+               iopsych,
+               psych,
+               quantreg,
+               lavaan,
+               xtable,
+               reshape2,
+               GPArotation,
+               Amelia,
+               expss,
+               multilevel,
+               janitor,
+               mice,
+               lmtest,
+               naniar,
+               tidylog
+)
+
+conflicts_prefer(dplyr::rename)
+conflicts_prefer(dplyr::filter)
+conflicts_prefer(dplyr::mutate)
+```
+```{r}
+library(psych)
+dfhw <- read.csv('~/Desktop/Advanced Analytics/R Project Folder/00_Data/SAQ.csv') # importing data file
+str(dfhw) # looking at structure of data
+```
+```{r}
+dfhw$Question_03 <- 6 - dfhw$Question_03 # reverse scoring Question 03
+```
+
+```{r}
+library(Amelia) # checking for missing data
+missmap(dfhw)
+```
+```{r}
+dfhw_23 <- dfhw[,1:23] # select just the items
+set.seed(2026) # set the random seed for reproducibility
+cutoff <- qchisq(
+  p = .999,
+  df = ncol(dfhw_23)
+) # compute the chi-square cutoff for identifying multivariate outliers.
+mahal = mahalanobis(dfhw_23,
+                    colMeans(dfhw_23),
+                    cov(dfhw_23))
+cutoff
+ncol(dfhw_23)
+summary(mahal < cutoff) # evaluate which cases fall below the cutoff
+```
+```{r}
+nomiss_mahal <- dfhw_23 %>%
+    bind_cols(mahal) %>%
+    rename(mahal = `...24`) # renaming the new column "mahal"
+mahal_out <- nomiss_mahal %>%
+    filter(mahal > cutoff) %>%
+    arrange(desc(mahal)) # sort mahal values from most to least
+options(max.print=5000)
+print(mahal_out)
+```
+After examining these responses, I've made the determination not to remove any of these outliers that exceed the chi-squared cutoff. Given the absence of information such as completion time, my visual inspection of the varied response patterns and lack of longstring indices lead me to conclude that outlier removal is not justified at this time. Subsequent anaylsis can involve removing these outliers to see whether they are highly influential.
+```{r}
+library(MVN) #assessing normality
+mvn(dfhw_23,
+    mvn_test = "mardia")
+```
+The data violate multivariate normality, which is expected given that Likert-style responses can never be perfectly normal. As such, we will use use a polychoric correlation matrix as the input for EFA.
+```{r, eval = FALSE}
+library(psych)
+poly_cor <- cor(dfhw[,1:23])$rho #creating polychoric correlation matrix
+poly_long <- as.data.frame(as.table(poly_cor)) %>%
+  filter(as.numeric(Var1) <= as.numeric(Var2))
+install.packages("plotly")
+library(plotly) 
+plot_ly( #plotting correlation matrix as a heatmap
+  data = poly_long,
+  x = ~Var2,
+  y = ~Var1,
+  z = ~Freq,
+  text = ~round(Freq, 2), 
+  type = "heatmap",
+  colorscale = list(
+    c(0, "blue"),  # Minimum correlation (-1)
+    c(0.5, "white"), 
+    c(1, "red")  # Maximum correlation (1)
+  ),
+  zmin = -1,  # Set the minimum value of the color bar
+  zmax = 1,   # Set the maximum value of the color bar
+  showscale = TRUE
+) %>%
+  layout(
+    xaxis = list(title = "Variables", tickangle = 45),
+    yaxis = list(title = "Variables"),
+    title = "Correlation Matrix",
+    colorbar = list(title = "Correlation", tickvals = c(-1, -0.5, 0, 0.5, 1))
+  )
+```
+The polychoric correlation matrix was inspected to identify items with high correlations as candidates for removal due to multicollinearity. There were no cells with dark red or dark blue colors in the heatmap, indicating that multicollinearity is not a concern in this dataset.
+```{r}
+correl = cor(dfhw_23, use = "pairwise.complete.obs") #assessing additivity
+symnum(correl)
+correl
+cortest.bartlett(correl, n = nrow(dfhw_23)) #running Bartlett's Test of Sphericity on the correlation matrix
+# H0: The correlation matrix is an identity matrix (all off-diagonal r = 0 —
+#     variables are uncorrelated and share no common variance)
+# H1: The correlation matrix is NOT an identity matrix (meaningful correlations
+#     exist among variables, making factor analysis appropriate)
+```
+The low p-value for the Bartlett's test of sphericity is significant, meaning we can reject the null hypothesis. The correlation matrix is significantly different from an identity matrix, meaning we have large enough correlations for EFA.
+```{r}
+KMO(correl[,1:23]) # running Kaiser-Meyer-Olkin (KMO) measure of sampling adequacy
+```
+The overall MSA is quite high, indicating that the pattern of correlations among variables is compact enough to yield distinct, reliable factors. While Question 23 has the lowest individual MSA, no specific item is low enough to be deemed unacceptable and warrant removal.
+
+We can conclude that this data is OK to run an EFA on.
+```{r}
+dfhw_23 <- dfhw_23 %>% # creating ID variable for data set
+    mutate(id = row_number())
+```
+
+```{r}
+set.seed(2026)
+training <- sample(dfhw_23$id, length(dfhw_23$id)*0.5) #splitting data 50-50
+dfhw_training <- subset(dfhw_23, id %in% training) #creating training set
+dfhw_test <- subset(dfhw_23, !(id %in% training)) #creating test set
+```
+I split the data 50-50 since both sets still exceed the minimum recommended sample size of N = 200.
+```{r}
+hist(dfhw_training$Question_01, breaks = 5)
+hist(dfhw_training$Question_02, breaks = 5)
+hist(dfhw_training$Question_03, breaks = 5)
+hist(dfhw_training$Question_04, breaks = 5)
+hist(dfhw_training$Question_05, breaks = 5)
+hist(dfhw_training$Question_06, breaks = 5)
+hist(dfhw_training$Question_07, breaks = 5)
+hist(dfhw_training$Question_08, breaks = 5)
+hist(dfhw_training$Question_09, breaks = 5)
+hist(dfhw_training$Question_10, breaks = 5)
+hist(dfhw_training$Question_11, breaks = 5)
+hist(dfhw_training$Question_12, breaks = 5)
+hist(dfhw_training$Question_13, breaks = 5)
+hist(dfhw_training$Question_14, breaks = 5)
+hist(dfhw_training$Question_15, breaks = 5)
+hist(dfhw_training$Question_16, breaks = 5)
+hist(dfhw_training$Question_17, breaks = 5)
+hist(dfhw_training$Question_18, breaks = 5)
+hist(dfhw_training$Question_19, breaks = 5)
+hist(dfhw_training$Question_20, breaks = 5)
+hist(dfhw_training$Question_21, breaks = 5)
+hist(dfhw_training$Question_22, breaks = 5)
+hist(dfhw_training$Question_23, breaks = 5)
+```
+```{r}
+fa.parallel(dfhw_training[c(2:23)])
+```
+
+```{r}
+poly_cor <- polychoric(dfhw[,1:23])$rho #creating polychoric correlation matrix
+fa_pa_3_trn <- fa(poly_cor, nfactors = 3, rotate = "oblimin", #using oblique rotation
+   fm = "pa", n.obs = nrow(dfhw_training)) #using principal axis
+print(fa_pa_3_trn$loadings, cutoff = .3)
+```
+I used principal axis as the type of EFA since we demonstrated earlier that the data violates the assumption of multivariate normality required to use maximum likelihood.
+
+I used oblimin for the factor rotation, as oblique rotation is more commonly used in contemporary research, particularly in fields like psychology where correlated factors are expected.
+```{r}
+fa_pa_4_trn <- fa(poly_cor, nfactors = 4, rotate = "oblimin", #using oblique rotation
+   fm = "pa", n.obs = nrow(dfhw_training)) #using parallel analysis
+print(fa_pa_4_trn$loadings, cutoff = .3)
+```
+```{r}
+dfhw_training_MOD <- dfhw_training %>%
+    dplyr::select(-c(Question_03, Question_14, Question_18)) #removing items that were cross-loading
+colnames(dfhw_training_MOD) #checking positions of items
+poly_cor_dfhw_training_MOD <- polychoric(dfhw_training_MOD[1:20])$rho 
+fa_pa_4_trn_MOD <- fa(poly_cor_dfhw_training_MOD, nfactors = 4,  #keeping number of factors at 4
+   fm = "pa", 
+   rotate = "oblimin",
+   n.obs = nrow(dfhw_training))
+print(fa_pa_4_trn_MOD)
+print(fa_pa_4_trn_MOD$loadings, cutoff = .3)
+```
+There are four factors in the resulting simple structure. To name each of them, I'd call PA1 the "Fear of Computers"; PA2 the "Fear of Math"; PA3 the "Fear of External Perceptions"; and PA 4 the "Fear of Statistics."
+```{r}
+colnames(fa_pa_4_trn_MOD$loadings) <- c("Fear of Computers", "Fear of Math", "Fear of External Perceptions", "Fear of Statistics") #integrating names of factors
+print(fa_pa_4_trn_MOD$loadings, cutoff = .3)
+```
+```{r}
+library(dplyr)
+hwscale_items <- dfhw_training_MOD %>% #creating dataframe with only the items of interest
+    dplyr::select(-c(id)) #removing id since it's not an itme
+hwscale_keys_list <- list(fearstat = c(1, 3, 4, 11, 13, 16, 17), #matching items to factors
+                      fearext = c(2, 8, 15, 18, 19),
+                      fearcomp = c(5, 6, 9, 12),
+                      fearmath = c(7, 10, 14)
+                      )
+hwscale_keys <- make.keys(hwscale_items, hwscale_keys_list, item.labels = colnames(hwscale_items))
+```
+
+```{r}
+hwscores <- scoreItems(hwscale_keys, hwscale_items, impute = "none", #scoring the items
+                         min = 1, max = 5, digits = 3)
+head(hwscores$scores)
+hwscores_df <- as.data.frame(hwscores$scores)
+```
+```{r}
+hwmodel <- '
+  FEARSTAT =~ Question_01 + Question_04 + Question_05 + Question_12 + Question_16 + Question_20 + Question_21
+  FEAREXT =~ Question_02 + Question_09 + Question_19 + Question_22 + Question_23
+  FEARCOMP =~ Question_06 + Question_07 + Question_10 + Question_13
+  FEARMATH =~ Question_08 + Question_11 + Question_17
+'
+```
+
+```{r}
+fit_hw <- cfa(
+  model   = hwmodel,
+  data    = dfhw_test,
+  estimator = "WLSMV",
+  ordered = TRUE, # since all variables are ordinal
+  missing = "pairwise"
+)
+summary(fit_hw,
+        fit.measures  = TRUE,
+        standardized  = TRUE)
+```
+```{r}
+fit_indices <- c("tli",
+                 "rmsea")
+fitMeasures(fit_hw, fit_indices) #selecting fit statistics
+```
+The TLI of my final model is 0.974, which is indicative of excellent fit.
+
+The RMSEA of my final model is 0.060, which is indicative of acceptable-to-good fit.
+```{r}
+FEARSTAT <- hwscale_items %>%
+    dplyr::select(c(Question_01, Question_04, Question_05, Question_12, Question_16, Question_20, Question_21))
+
+FEAREXT <- hwscale_items %>%
+    dplyr::select(c(Question_02, Question_09, Question_19, Question_22, Question_23))
+
+FEARCOMP <- hwscale_items %>%
+    dplyr::select(c(Question_06, Question_07, Question_10, Question_13))
+
+FEARMATH <- hwscale_items %>%
+    dplyr::select(c(Question_08, Question_11, Question_17))
+```
+These are my four scales based on the factors identified earlier. They are Fear of Statistics, Fear of External Perceptions, Fear of Computers, and Fear of Math.
+```{r}
+hwscale_keys_list <- list(fearstat = c("Question_01", "Question_04", "Question_05", "Question_12", "Question_16", "Question_20", "Question_21"))
+hwscale_keys <- make.keys(FEARSTAT, hwscale_keys_list, item.labels = colnames(FEARSTAT))
+FEARSTAT_ALPHA <- psych::alpha(x = FEARSTAT[(hwscale_keys_list$fearstat)], keys = hwscale_keys)
+FEARSTAT_total <- round(as.data.frame(FEARSTAT_ALPHA$total), 3)
+FEARSTAT_alpha_drop <- round(as.data.frame(FEARSTAT_ALPHA$alpha.drop), 3)
+FEARSTAT_item_stat <- round(as.data.frame(FEARSTAT_ALPHA$item.stats), 3)
+FEARSTAT_ALPHA
+```
+Raw alpha for Fear of Statistics is 0.805, which would be considered good reliability.
+```{r}
+hwscale_keys_list <- list(fearext = c("Question_02", "Question_09", "Question_19", "Question_22", "Question_23"))
+hwscale_keys <- make.keys(FEAREXT, hwscale_keys_list, item.labels = colnames(FEAREXT))
+FEAREXT_ALPHA <- psych::alpha(x = FEAREXT[(hwscale_keys_list$fearext)], keys = hwscale_keys)
+FEAREXT_total <- round(as.data.frame(FEAREXT_ALPHA$total), 3)
+FEAREXT_alpha_drop <- round(as.data.frame(FEAREXT_ALPHA$alpha.drop), 3)
+FEAREXT_item_stat <- round(as.data.frame(FEAREXT_ALPHA$item.stats), 3)
+FEAREXT_ALPHA
+```
+Raw alpha for Fear of External Perceptions is 0.600, which would be considered not be considered acceptable reliability. This suggests that we might want to revisit the model to consider an alternate simple structure.
+```{r}
+hwscale_keys_list <- list(fearcomp = c("Question_06", "Question_07", "Question_10", "Question_13"))
+hwscale_keys <- make.keys(FEARCOMP, hwscale_keys_list, item.labels = colnames(FEARCOMP))
+FEARCOMP_ALPHA <- psych::alpha(x = FEARCOMP[(hwscale_keys_list$fearcomp)], keys = hwscale_keys)
+FEARCOMP_total <- round(as.data.frame(FEARCOMP_ALPHA$total), 3)
+FEARCOMP_alpha_drop <- round(as.data.frame(FEARCOMP_ALPHA$alpha.drop), 3)
+FEARCOMP_item_stat <- round(as.data.frame(FEARCOMP_ALPHA$item.stats), 3)
+FEARCOMP_ALPHA
+```
+Raw alpha for Fear of Computers is 0.719, which would be considered acceptable reliability.
+```{r}
+hwscale_keys_list <- list(fearmath = c("Question_08", "Question_11", "Question_17"))
+hwscale_keys <- make.keys(FEARMATH, hwscale_keys_list, item.labels = colnames(FEARMATH))
+FEARMATH_ALPHA <- psych::alpha(x = FEARMATH[(hwscale_keys_list$fearmath)], keys = hwscale_keys)
+FEARMATH_total <- round(as.data.frame(FEARMATH_ALPHA$total), 3)
+FEARMATH_alpha_drop <- round(as.data.frame(FEARMATH_ALPHA$alpha.drop), 3)
+FEARMATH_item_stat <- round(as.data.frame(FEARMATH_ALPHA$item.stats), 3)
+FEARMATH_ALPHA
+```
+Raw alpha for Fear of Statistics is 0.814, which would be considered good reliability.

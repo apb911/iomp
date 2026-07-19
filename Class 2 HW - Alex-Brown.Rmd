@@ -1,0 +1,161 @@
+---
+title: "Class 2 HW - Alex Brown"
+output: pdf_document
+---
+
+#Loading Packages
+```{r}
+#| label: load-packages
+suppressPackageStartupMessages({
+  library(dplyr);
+  library(tidymodels); library(parsnip)
+  library(recipes); library(workflows); 
+  library(conflicted)
+  library(tidylog, warn.conflicts = FALSE)
+  library(MASS) #loads in Boston data set
+})
+```
+
+
+# Question 1
+
+Create a `parsnip` specification for a linear regression model.
+
+# HW code
+```{r}
+lm_spec <- linear_reg() %>%
+  set_mode("regression") %>% #could be omitted as regression is the default mode of linear_reg
+  set_engine("lm")
+```
+
+# Question 2
+
+Once we have the specification we can `fit` it by supplying a formula expression and the data we want to fit the model on.
+The formula is written on the form `y ~ x` where `y` is the name of the response and `x` is the name of the predictors.
+The names used in the formula should match the names of the variables in the data set passed to `data`. 
+
+Use `lm_spec` to fit the model of `medv` predicted by every predictor variable. Hint: you can use "." to specify every predictor.
+
+# HW code
+```{r}
+# head(Boston) #previewing data
+# nrow(Boston) #confirming number of data points in Boston dataset
+lm_fit <- lm_spec %>%
+  fit(medv ~ ., data = Boston) #creating linear regression model predicting median value of 
+# owner-occupied homes using all other predictors in dataset
+lm_fit
+```
+
+# Question 3
+
+Get a summary of your model using `pluck` and `summary`
+
+# HW code
+```{r}
+lm_fit %>% 
+  pluck("fit") %>% #provides more information beyond coefficients, including residuals and 
+    # significance statistics
+  summary()
+```
+
+# Question 4
+
+Take a look at `lm_fit` with `tidy`
+
+# HW Code
+```{r}
+tidy(lm_fit) #provides the same coefficient and significance statistics as above in a dataframe
+```
+
+# Question 5
+
+Extract the model statistics using `glance`
+
+#HW code
+```{r}
+glance(lm_fit) #provides the same model statistics as above plus more as a dataframe
+```
+
+# Question 6
+
+Get the predicted `medv` values from your model using `predict`
+
+#HW code
+```{r}
+predict(lm_fit, new_data = Boston) #extracts all 506 predicted values from the regression model
+```
+
+
+# Question 7
+
+Bind the predicted columns to your existing data
+
+#HW code
+```{r}
+conflicts_prefer(dplyr::select) #establishing preferred package for use of 'select' function
+bind_cols(
+  predict(lm_fit, new_data = Boston), #binds predicted values to dataset containing observed values
+  Boston
+) %>%
+  select(medv, .pred) 
+# compares observed median values of owner-occupied homes to predicted values in a dataframe
+```
+
+# Question 8
+
+Now, make things easier by just using the `augment` function to do this.
+
+#HW code
+```{r}
+augment(lm_fit, new_data = Boston) 
+# adds predicted values found from linear regression model to original data
+```
+
+
+# Question 9
+
+Focus specifically on the median value and the `.pred`, then you can select those two columns
+
+#HW code
+```{r}
+augment(lm_fit, new_data = Boston) %>%
+  select(medv, .pred) 
+# selects the same dataframe as above to compare the observed median home values with the
+# predicted values
+```
+
+
+# Question 10
+
+Create a `recipe` with an interaction step between lstat and age
+
+#HW code
+```{r}
+rec_spec <- recipe(medv ~ ., data = Boston) %>% 
+    # adds pre-processing step to include interaction analysis of lstat and age
+  step_interact(~ lstat:age)
+```
+
+# Question 11
+
+Create a `workflow` and add your lm_spec model and your rec_spec recipe.
+
+#HW code
+```{r}
+lm_wf <- workflow() %>% #bundles pre-processing recipe step into parsnip model 
+  add_model(lm_spec) %>%
+  add_recipe(rec_spec)
+```
+
+# Question 12
+
+Fit your `workflow`.
+
+#HW code
+```{r}
+lm_wf %>% fit(Boston) 
+# finds fit of model using entire workflow process, yielding a coefficient for the interaction
+# term and coefficients for the other predictors that differ from the first 
+# regression model
+```
+
